@@ -16,6 +16,16 @@ const SECURITY_HEADERS = {
   "x-robots-tag": "noindex, nofollow",
   "referrer-policy": "no-referrer",
   "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "strict-transport-security": "max-age=31536000",
+  "permissions-policy": "geolocation=(self), camera=(self), microphone=(), payment=()",
+  "cross-origin-opener-policy": "same-origin",
+  "content-security-policy":
+    "default-src 'self'; script-src 'self' 'sha256-HQ1LQwQaMxyurqCFBg1fx1NDC3RyCWj1hfzzaOf7RRM='; " +
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; " +
+    "font-src 'self' data:; connect-src 'self'; worker-src 'self'; " +
+    "manifest-src 'self'; object-src 'none'; base-uri 'self'; " +
+    "form-action 'self'; frame-ancestors 'none'",
 };
 let schemaReady = null;
 
@@ -75,10 +85,49 @@ function withinHours(start, end) {
 }
 function makeOrderCode() {
   const chars = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+  const bytes = crypto.getRandomValues(new Uint8Array(6));
   let s = "";
-  for (let i = 0; i < 6; i++) s += chars[Math.floor(Math.random() * chars.length)];
+  for (let i = 0; i < 6; i++) s += chars[bytes[i] % chars.length];
   return "BH-" + s;
 }
+function safeEqual(a, b) {
+  a = String(a); b = String(b);
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/* Fixed-window rate limit in D1 (shared across Worker instances).
+   Returns true when the caller is OVER the limit. Fails open on DB error
+   so a limiter hiccup never blocks real customers/admin. */
+async function rateLimited(env, key, limit, windowSeconds) {
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const windowStart = now - (now % windowSeconds);
+    const row = await env.DB.prepare(
+      `INSERT INTO rate_limits (key, window_start, count) VALUES (?,?,1)
+       ON CONFLICT(key, window_start) DO UPDATE SET count = count + 1
+       RETURNING count`).bind(key, windowStart).first();
+    if (Math.random() < 0.02) {
+      await env.DB.prepare("DELETE FROM rate_limits WHERE window_start < ?")
+        .bind(now - 86400).run().catch(() => {});
+    }
+    return row && Number(row.count) > limit;
+  } catch (e) { return false; }
+}
+const clientIp = (request) => request.headers.get("cf-connecting-ip") || "local";
+const cleanText = (v, max) => String(v == null ? "" : v).trim().slice(0, max);
+const validTime = (v, fallback) =>
+  /^([01]\d|2[0-3]):[0-5]\d$/.test(String(v || "")) ? String(v) : fallback;
+/* Photo/logo/QR URLs: only our own uploads or plain https images. */
+const safeImageUrl = (v) => {
+  const u = cleanText(v, 500);
+  if (!u) return null;
+  if (/^\/photos\/[0-9a-f-]{36}$/i.test(u)) return u;
+  if (/^https:\/\/[^\s"'<>]+$/i.test(u)) return u;
+  return null;
+};
 
 /* ---------- schema + seed (automatic, first request) ---------- */
 async function ensureSchema(env) {
@@ -95,6 +144,7 @@ async function ensureSchema(env) {
         env.DB.prepare("CREATE TABLE IF NOT EXISTS push_subscriptions (endpoint TEXT PRIMARY KEY, role TEXT NOT NULL, phone TEXT, p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))"),
         env.DB.prepare("CREATE TABLE IF NOT EXISTS presence (session_id TEXT PRIMARY KEY, last_seen INTEGER NOT NULL)"),
         env.DB.prepare("CREATE TABLE IF NOT EXISTS categories (id TEXT PRIMARY KEY, name TEXT NOT NULL, name_bn TEXT, sort_order INTEGER NOT NULL DEFAULT 0, visible INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now')))"),
+        env.DB.prepare("CREATE TABLE IF NOT EXISTS rate_limits (key TEXT NOT NULL, window_start INTEGER NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (key, window_start))"),
         env.DB.prepare("CREATE TABLE IF NOT EXISTS drivers (id TEXT PRIMARY KEY, name TEXT NOT NULL, phone TEXT NOT NULL, pin_salt TEXT NOT NULL, pin_hash TEXT NOT NULL, is_online INTEGER NOT NULL DEFAULT 1, is_active INTEGER NOT NULL DEFAULT 1, last_seen_at TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')))"),
       ]);
       // Safe migration for databases created before these columns existed.
@@ -313,11 +363,11 @@ function pinLooksWeak(pin) {
 async function pinInUse(env, pin, excludeDriverId) {
   const settings = await getSettingsRow(env);
   if (settings.admin_pin_hash &&
-      (await sha256Hex(settings.admin_pin_salt + ":" + pin)) === settings.admin_pin_hash) return true;
+      safeEqual(await sha256Hex(settings.admin_pin_salt + ":" + pin), settings.admin_pin_hash)) return true;
   const drivers = await env.DB.prepare("SELECT id, pin_salt, pin_hash FROM drivers").all();
   for (const d of drivers.results) {
     if (excludeDriverId && d.id === excludeDriverId) continue;
-    if ((await sha256Hex(d.pin_salt + ":" + pin)) === d.pin_hash) return true;
+    if (safeEqual(await sha256Hex(d.pin_salt + ":" + pin), d.pin_hash)) return true;
   }
   return false;
 }
@@ -449,9 +499,27 @@ async function api(request, env, url) {
   await ensureSchema(env);
   const path = url.pathname;
   const method = request.method;
+  /* CSRF defence: state-changing API calls must come from our own pages.
+     (Session cookies are also HttpOnly + SameSite=Lax.) */
+  if (method !== "GET" && method !== "HEAD") {
+    const origin = request.headers.get("origin");
+    if (origin) {
+      let originHost = null;
+      try { originHost = new URL(origin).host; } catch (e) {}
+      if (originHost !== url.host) return err("Forbidden", 403);
+    }
+    const len = Number(request.headers.get("content-length") || 0);
+    const cap = path === "/api/admin/upload" ? 3 * 1024 * 1024 : 64 * 1024;
+    if (len > cap) return err("Request too large", 413);
+  }
   const isJson = (request.headers.get("content-type") || "").includes("application/json");
-  const body = method === "GET" || method === "DELETE" || !isJson
-    ? {} : await request.json().catch(() => ({}));
+  let body = {};
+  if (method !== "GET" && method !== "DELETE" && isJson) {
+    const text = await request.text().catch(() => "");
+    if (text.length > 64 * 1024) return err("Request too large", 413);
+    try { body = JSON.parse(text || "{}"); } catch (e) { body = {}; }
+    if (!body || typeof body !== "object" || Array.isArray(body)) body = {};
+  }
 
   if (path === "/api/bootstrap" && method === "GET") {
     const [settings, stores, products, categories] = await Promise.all([
@@ -493,6 +561,17 @@ async function api(request, env, url) {
     if (!sub.endpoint || !sub.keys || !sub.keys.p256dh || !sub.keys.auth) {
       return err("Invalid subscription");
     }
+    /* Only real browser push services — the server later POSTs to this
+       URL, so arbitrary endpoints would be an SSRF hole. */
+    let pushHost = "";
+    try { const u = new URL(String(sub.endpoint)); if (u.protocol === "https:") pushHost = u.hostname; } catch (e) {}
+    const pushOk = pushHost === "fcm.googleapis.com" || pushHost === "web.push.apple.com" ||
+      pushHost.endsWith(".push.services.mozilla.com") ||
+      pushHost.endsWith(".notify.windows.com") || pushHost === "updates.push.services.mozilla.com";
+    if (!pushOk) return err("Invalid subscription");
+    if (await rateLimited(env, "push:" + clientIp(request), 30, 3600)) {
+      return err("Too many requests. Try again later.", 429);
+    }
     const phone = role === "customer" ? await customerPhone(request, env) : null;
     const driverId = role === "driver" ? pushSession.driverId : null;
     await env.DB.prepare(
@@ -515,6 +594,9 @@ async function api(request, env, url) {
 
   /* ----- customer login / profile / my orders ----- */
   if (path === "/api/customer/login" && method === "POST") {
+    if (await rateLimited(env, "custlogin:" + clientIp(request), 30, 900)) {
+      return err("Too many attempts. Try again later.", 429);
+    }
     const name = String(body.name || "").trim().slice(0, 80);
     const phone = normalizePhone(body.phone);
     if (!name) return err("Please enter your name");
@@ -570,6 +652,9 @@ async function api(request, env, url) {
   }
 
   if (path === "/api/orders" && method === "POST") {
+    if (await rateLimited(env, "order:" + clientIp(request), 20, 3600)) {
+      return err("Too many orders. Please wait a little and try again.", 429);
+    }
     const settings = await getSettingsRow(env);
     if (!settings.delivery_on || !withinHours(settings.delivery_start, settings.delivery_end)) {
       return err("Delivery is currently unavailable", 403);
@@ -580,7 +665,7 @@ async function api(request, env, url) {
     const name = String(body.customerName || "").trim().slice(0, 80);
     const phone = sessionPhone || normalizePhone(body.phone) || "";
     const address = String(body.address || "").trim().slice(0, 500);
-    const itemsIn = Array.isArray(body.items) ? body.items : [];
+    const itemsIn = Array.isArray(body.items) ? body.items.slice(0, 50) : [];
     if (!name || !phone || !address || !itemsIn.length) return err("Invalid order details");
     if (sessionPhone) {
       const oLat = validLatLng(body.lat, body.lng) ? Number(body.lat) : null;
@@ -644,6 +729,9 @@ async function api(request, env, url) {
 
   const trackMatch = path.match(/^\/api\/orders\/([A-Za-z0-9-]+)$/);
   if (trackMatch && method === "GET") {
+    if (await rateLimited(env, "track:" + clientIp(request), 120, 3600)) {
+      return err("Too many requests. Try again later.", 429);
+    }
     const row = await env.DB.prepare(ORDER_SELECT + " WHERE orders.code = ?")
       .bind(trackMatch[1].toUpperCase()).first();
     return row ? json({ order: trackOut(row) }) : err("Order not found", 404);
@@ -675,9 +763,9 @@ async function api(request, env, url) {
     if (attempts >= 10) return err("Too many attempts. Try again later.", 429);
     const settings = await getSettingsRow(env);
     if (!settings.admin_pin_hash) return err("Setup required", 409);
-    const pin = String(body.pin || "");
+    const pin = String(body.pin || "").slice(0, 16);
     const hash = await sha256Hex(settings.admin_pin_salt + ":" + pin);
-    if (hash === settings.admin_pin_hash) {
+    if (safeEqual(hash, settings.admin_pin_hash)) {
       await env.PHOTOS.delete(attemptsKey);
       return json({ ok: true, role: "admin" }, 200, { "set-cookie": await startSession(env) });
     }
@@ -685,7 +773,7 @@ async function api(request, env, url) {
     // so an order can never be accepted under the wrong name).
     const drivers = await env.DB.prepare("SELECT * FROM drivers WHERE is_active = 1").all();
     for (const driver of drivers.results) {
-      if ((await sha256Hex(driver.pin_salt + ":" + pin)) === driver.pin_hash) {
+      if (safeEqual(await sha256Hex(driver.pin_salt + ":" + pin), driver.pin_hash)) {
         await env.PHOTOS.delete(attemptsKey);
         await env.DB.prepare(
           "UPDATE drivers SET is_online = 1, last_seen_at = datetime('now') WHERE id = ?")
@@ -696,6 +784,7 @@ async function api(request, env, url) {
       }
     }
     await env.PHOTOS.put(attemptsKey, String(attempts + 1), { expirationTtl: 900 });
+    await sleep(600); // slow down PIN guessing
     return err("Wrong PIN", 401);
   }
   if (path === "/api/admin/logout" && method === "POST") {
@@ -920,7 +1009,7 @@ async function api(request, env, url) {
         await env.DB.prepare(
           `UPDATE orders SET status = ?, cancel_reason = ?, extra_charge = ?, total = ?,
              driver_id = ?, cancelled_by = ?, updated_at = datetime('now') WHERE id = ?`)
-          .bind(body.status, body.cancelReason || null, extraCharge, newTotal, driverId,
+          .bind(body.status, cleanText(body.cancelReason, 200) || null, extraCharge, newTotal, driverId,
                 body.status === "cancelled" ? (isMainAdmin ? "admin" : "driver") : existing.cancelled_by,
                 orderMatch[1]).run();
         if (isMainAdmin && driverId && driverId !== existing.driver_id) {
@@ -941,7 +1030,7 @@ async function api(request, env, url) {
                 (Number(row.extra_charge) > 0 ? " (incl. extra delivery charge ₹" + Number(row.extra_charge) + ")" : "") +
                 (row.driver_name ? " · Delivery by " + row.driver_name : "")
               : "") +
-            (body.status === "cancelled" && body.cancelReason ? " (" + body.cancelReason + ")" : ""),
+            (body.status === "cancelled" && body.cancelReason ? " (" + cleanText(body.cancelReason, 200) + ")" : ""),
           url: "/", tag: "order-" + row.code,
         }, url.origin);
       }
@@ -953,9 +1042,11 @@ async function api(request, env, url) {
       await env.DB.prepare(
         `INSERT INTO stores (id,name,name_bn,photo_url,is_open,opens,closes,lat,lng)
          VALUES (?,?,?,?,?,?,?,?,?)`
-      ).bind(id, body.name || "", body.nameBn || null, body.photoUrl || null,
-             body.isOpen ? 1 : 0, body.opens || "09:00", body.closes || "21:00",
-             body.lat ?? null, body.lng ?? null).run();
+      ).bind(id, cleanText(body.name, 120), cleanText(body.nameBn, 120) || null,
+             safeImageUrl(body.photoUrl), body.isOpen ? 1 : 0,
+             validTime(body.opens, "09:00"), validTime(body.closes, "21:00"),
+             validLatLng(body.lat, body.lng) ? Number(body.lat) : null,
+             validLatLng(body.lat, body.lng) ? Number(body.lng) : null).run();
       const row = await env.DB.prepare("SELECT * FROM stores WHERE id = ?").bind(id).first();
       return json({ store: storeOut(row) }, 201);
     }
@@ -966,8 +1057,11 @@ async function api(request, env, url) {
       await env.DB.prepare(
         `UPDATE stores SET name=?, name_bn=?, photo_url=?, is_open=?, opens=?, closes=?, lat=?, lng=?
          WHERE id=?`
-      ).bind(body.name || "", body.nameBn || null, body.photoUrl || null, body.isOpen ? 1 : 0,
-             body.opens || "09:00", body.closes || "21:00", body.lat ?? null, body.lng ?? null,
+      ).bind(cleanText(body.name, 120), cleanText(body.nameBn, 120) || null,
+             safeImageUrl(body.photoUrl), body.isOpen ? 1 : 0,
+             validTime(body.opens, "09:00"), validTime(body.closes, "21:00"),
+             validLatLng(body.lat, body.lng) ? Number(body.lat) : null,
+             validLatLng(body.lat, body.lng) ? Number(body.lng) : null,
              storeMatch[1]).run();
       const row = await env.DB.prepare("SELECT * FROM stores WHERE id = ?").bind(storeMatch[1]).first();
       if (row && oldStore && oldStore.photo_url !== row.photo_url) {
@@ -991,9 +1085,11 @@ async function api(request, env, url) {
       await env.DB.prepare(
         `INSERT INTO products (id,store_id,name,name_bn,price,unit,category,photo_url,available)
          VALUES (?,?,?,?,?,?,?,?,?)`
-      ).bind(id, body.storeId, body.name || "", body.nameBn || null, Number(body.price) || 0,
-             body.unit || null, body.category || "other", body.photoUrl || null,
-             body.available ? 1 : 0).run();
+      ).bind(id, cleanText(body.storeId, 64), cleanText(body.name, 160),
+             cleanText(body.nameBn, 160) || null,
+             Math.min(1000000, Math.max(0, Number(body.price) || 0)),
+             cleanText(body.unit, 40) || null, cleanText(body.category, 64) || "other",
+             safeImageUrl(body.photoUrl), body.available ? 1 : 0).run();
       const row = await env.DB.prepare("SELECT * FROM products WHERE id = ?").bind(id).first();
       return json({ product: productOut(row) }, 201);
     }
@@ -1004,9 +1100,11 @@ async function api(request, env, url) {
       await env.DB.prepare(
         `UPDATE products SET store_id=?, name=?, name_bn=?, price=?, unit=?, category=?,
          photo_url=?, available=? WHERE id=?`
-      ).bind(body.storeId, body.name || "", body.nameBn || null, Number(body.price) || 0,
-             body.unit || null, body.category || "other", body.photoUrl || null,
-             body.available ? 1 : 0, productMatch[1]).run();
+      ).bind(cleanText(body.storeId, 64), cleanText(body.name, 160),
+             cleanText(body.nameBn, 160) || null,
+             Math.min(1000000, Math.max(0, Number(body.price) || 0)),
+             cleanText(body.unit, 40) || null, cleanText(body.category, 64) || "other",
+             safeImageUrl(body.photoUrl), body.available ? 1 : 0, productMatch[1]).run();
       const row = await env.DB.prepare("SELECT * FROM products WHERE id = ?").bind(productMatch[1]).first();
       if (row && oldProduct && oldProduct.photo_url !== row.photo_url) {
         await deletePhotoIfUnused(env, oldProduct.photo_url);
@@ -1024,7 +1122,7 @@ async function api(request, env, url) {
 
     /* ----- category sections (main admin only; riders blocked above) ----- */
     if (path === "/api/admin/categories" && method === "POST") {
-      const name = String(body.name || "").trim();
+      const name = cleanText(body.name, 80);
       if (!name) return err("Section name is required");
       let slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
       if (!slug) slug = "section-" + crypto.randomUUID().slice(0, 8);
@@ -1034,7 +1132,7 @@ async function api(request, env, url) {
         "SELECT COALESCE(MAX(sort_order),0) AS m FROM categories WHERE id != 'dryfruits'").first();
       await env.DB.prepare(
         "INSERT INTO categories (id,name,name_bn,sort_order,visible) VALUES (?,?,?,?,1)"
-      ).bind(slug, name, String(body.nameBn || "").trim() || null, Number(maxRow.m || 0) + 10).run();
+      ).bind(slug, name, cleanText(body.nameBn, 80) || null, Number(maxRow.m || 0) + 10).run();
       const row = await env.DB.prepare("SELECT * FROM categories WHERE id = ?").bind(slug).first();
       return json({ category: categoryOut(row) }, 201);
     }
@@ -1048,11 +1146,11 @@ async function api(request, env, url) {
     }
     const categoryMatch = path.match(/^\/api\/admin\/categories\/([^/]+)$/);
     if (categoryMatch && method === "PUT") {
-      const name = String(body.name || "").trim();
+      const name = cleanText(body.name, 80);
       if (!name) return err("Section name is required");
       await env.DB.prepare(
         "UPDATE categories SET name=?, name_bn=?, visible=? WHERE id=?"
-      ).bind(name, String(body.nameBn || "").trim() || null,
+      ).bind(name, cleanText(body.nameBn, 80) || null,
              body.visible === false ? 0 : 1, categoryMatch[1]).run();
       const row = await env.DB.prepare("SELECT * FROM categories WHERE id = ?")
         .bind(categoryMatch[1]).first();
@@ -1080,17 +1178,18 @@ async function api(request, env, url) {
       await env.DB.prepare(
         `UPDATE settings SET delivery_on=?, delivery_start=?, delivery_end=?, per_km=?,
          min_charge=?, phone=?, upi_id=?, upi_qr_url=?, customer_logo_url=?, admin_logo_url=? WHERE id=1`
-      ).bind(body.deliveryOn ? 1 : 0, body.deliveryStart || "09:00", body.deliveryEnd || "21:00",
-             perKm, minCharge, body.phone || "",
-             body.upiId || null, body.upiQrUrl || null,
-             body.customerLogoUrl || null, body.adminLogoUrl || null).run();
+      ).bind(body.deliveryOn ? 1 : 0, validTime(body.deliveryStart, "09:00"),
+             validTime(body.deliveryEnd, "21:00"),
+             perKm, minCharge, cleanText(body.phone, 24),
+             cleanText(body.upiId, 80) || null, safeImageUrl(body.upiQrUrl),
+             safeImageUrl(body.customerLogoUrl), safeImageUrl(body.adminLogoUrl)).run();
       // Removing/replacing the UPI QR or a logo also deletes the old
       // image from KV (only when nothing else still references it).
       if (oldSettings) {
         for (const [oldUrl, newUrl] of [
-          [oldSettings.upi_qr_url, body.upiQrUrl || null],
-          [oldSettings.customer_logo_url, body.customerLogoUrl || null],
-          [oldSettings.admin_logo_url, body.adminLogoUrl || null],
+          [oldSettings.upi_qr_url, safeImageUrl(body.upiQrUrl)],
+          [oldSettings.customer_logo_url, safeImageUrl(body.customerLogoUrl)],
+          [oldSettings.admin_logo_url, safeImageUrl(body.adminLogoUrl)],
         ]) {
           if (oldUrl && oldUrl !== newUrl) await deletePhotoIfUnused(env, oldUrl);
         }
@@ -1102,11 +1201,22 @@ async function api(request, env, url) {
       const form = await request.formData().catch(() => null);
       const file = form && form.get("file");
       if (!file || typeof file === "string") return err("No file");
-      if (!/^image\//.test(file.type)) return err("Only images allowed");
       if (file.size > 2 * 1024 * 1024) return err("Image too large (max 2 MB)");
+      /* Verify the real file type from its bytes, never the claimed type:
+         only JPEG/PNG/WebP/GIF photos. SVG/HTML uploads are refused, so
+         an uploaded file can never run as a page/script on our domain. */
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const starts = (...sig) => sig.every((b, i) => bytes[i] === b);
+      let contentType = null;
+      if (starts(0xff, 0xd8, 0xff)) contentType = "image/jpeg";
+      else if (starts(0x89, 0x50, 0x4e, 0x47)) contentType = "image/png";
+      else if (starts(0x47, 0x49, 0x46, 0x38)) contentType = "image/gif";
+      else if (bytes.length > 12 && starts(0x52, 0x49, 0x46, 0x46) &&
+               bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50)
+        contentType = "image/webp";
+      if (!contentType) return err("Only JPG, PNG, WebP or GIF images allowed");
       const id = crypto.randomUUID();
-      await env.PHOTOS.put("photo:" + id, await file.arrayBuffer(),
-        { metadata: { contentType: file.type } });
+      await env.PHOTOS.put("photo:" + id, bytes, { metadata: { contentType } });
       return json({ url: "/photos/" + id }, 201);
     }
   }
@@ -1170,16 +1280,23 @@ async function handle(request, env, url) {
       if (url.pathname.startsWith("/api/")) return await api(request, env, url);
       if (url.pathname.startsWith("/photos/")) {
         const id = url.pathname.slice("/photos/".length);
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))
+          return new Response("Not found", { status: 404 });
         const { value, metadata } = await env.PHOTOS.getWithMetadata("photo:" + id, "arrayBuffer");
         if (!value) return new Response("Not found", { status: 404 });
+        const stored = metadata && metadata.contentType;
+        const safeType = ["image/jpeg", "image/png", "image/webp", "image/gif"].includes(stored)
+          ? stored : "image/jpeg";
         return new Response(value, { headers: {
-          "content-type": (metadata && metadata.contentType) || "image/jpeg",
+          "content-type": safeType,
+          "content-disposition": "inline",
           "cache-control": "public, max-age=31536000, immutable",
         }});
       }
       if (env.ASSETS) return env.ASSETS.fetch(request);
       return new Response("Not found", { status: 404 });
     } catch (e) {
-      return err("Server error: " + (e && e.message ? e.message : e), 500);
+      console.error(e); // details stay server-side, never sent to clients
+      return err("Something went wrong. Please try again.", 500);
     }
 }
