@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>BazarHub Admin</title>
+<meta name="theme-color" content="#075e27">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<link rel="manifest" href="/admin/manifest.webmanifest">
+<link rel="icon" href="/icons/admin-192.png">
+<link rel="apple-touch-icon" href="/icons/admin-192.png">
+<link rel="stylesheet" href="/assets/styles.css?v=12">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-in">
+    <div class="logo" id="brandLogo">B</div>
+    <span class="badge" style="background:#fff;color:#c62828;font-size:.85rem">Admin</span>
+    <div class="brand">
+      <h1>Bazar<span>Hub</span> <span id="adminWord" style="color:#fff"></span></h1>
+      <small id="autoSaveNote"></small>
+    </div>
+    <div class="top-actions">
+      <select id="langSelect" class="lang-select" aria-label="Language">
+        <option value="en">English</option>
+        <option value="bn">বাংলা</option>
+      </select>
+      <button id="logoutBtn" class="call-btn" hidden></button>
+    </div>
+  </div>
+</header>
+<div id="demoBanner" class="demo-banner" hidden></div>
+<main class="admin-wrap" id="app"></main>
+<div id="toast" class="toast"></div>
+<script src="/assets/core.js?v=14"></script>
+<script src="/assets/ringtone.js?v=12"></script>
+<script src="/assets/admin.js?v=13"></script>
+</body>
+</html>

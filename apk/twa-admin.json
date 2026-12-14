@@ -1,0 +1,1 @@
+{"packageId":"in.bazarhub.admin","host":"REPLACE_WITH_LIVE_HOST","name":"BazarHub Admin","launcherName":"BH Admin","startUrl":"/admin/","iconUrl":"https://REPLACE_WITH_LIVE_HOST/icons/admin-512.png","maskableIconUrl":"https://REPLACE_WITH_LIVE_HOST/icons/admin-512.png","themeColor":"#075e27","backgroundColor":"#ffffff","display":"standalone"}

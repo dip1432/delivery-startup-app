@@ -1,0 +1,8 @@
+wrangler.toml
+.wrangler/
+node_modules/
+*.keystore
+keystore.properties
+*.apk
+public/icons/*.png
+.DS_Store

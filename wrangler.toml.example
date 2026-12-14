@@ -1,0 +1,27 @@
+# Delivery Startup App — Cloudflare Worker + D1 + KV (all on one Cloudflare account)
+# Deploy steps are in README.md. Fill in the two IDs after creating
+# the D1 database and KV namespace, then:  npx wrangler deploy
+name = "delivery-startup-app"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Static customer/admin app served by the same Worker
+[assets]
+directory = "./public"
+binding = "ASSETS"
+# Worker serves dynamic manifests (uploaded logo = install icon)
+run_worker_first = ["/manifest.webmanifest", "/admin/manifest.webmanifest", "/.well-known/assetlinks.json", "/download", "/BazarHub.apk"]
+
+# Database: stores, products, orders, settings, admin PIN hash
+# Create once:  npx wrangler d1 create delivery-db
+[[d1_databases]]
+binding = "DB"
+database_name = "delivery-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Uploaded photos + admin sessions
+# Create once:  npx wrangler kv namespace create PHOTOS
+[[kv_namespaces]]
+binding = "PHOTOS"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
